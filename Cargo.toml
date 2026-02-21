@@ -1,0 +1,22 @@
+[package]
+name = "ue-assetaudit"
+version = "0.1.0"
+edition = "2021"
+authors = ["Alejandro Cabrera <voidreamer@gmail.com>"]
+description = "Fast CLI tool for auditing Unreal Engine project assets"
+license = "MIT"
+repository = "https://github.com/voidreamer/ue-assetaudit"
+keywords = ["unreal-engine", "gamedev", "audit", "assets", "cli"]
+categories = ["command-line-utilities", "game-development"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+walkdir = "2"
+sha2 = "0.10"
+colored = "2"
+rayon = "1.10"
+serde_json = "1"
+byteorder = "1"
+glob = "0.3"
