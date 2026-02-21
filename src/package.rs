@@ -1,23 +1,21 @@
-/// Minimal UE4/UE5 .uasset package header parser
-/// Reads enough of the binary format to extract asset metadata
-/// without requiring an Unreal Engine installation.
-///
-/// Reference: https://github.com/EpicGames/UnrealEngine (FPackageFileSummary)
+//! Minimal UE4/UE5 .uasset package header parser
+//!
+//! Reads just enough of the binary format to extract:
+//! - Package magic and version
+//! - Name table (for asset class identification)
+//! - Import/export tables (for dependency analysis)
 
 use byteorder::{LittleEndian, ReadBytesExt};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read};
 use std::path::Path;
 
-const UE4_MAGIC: u32 = 0x9E2A83C1;
+const PACKAGE_MAGIC: u32 = 0x9E2A83C1;
 
 #[derive(Debug)]
-pub struct PackageSummary {
+pub struct PackageHeader {
     pub magic: u32,
     pub legacy_version: i32,
-    pub file_version_ue4: i32,
-    pub file_version_ue5: i32,
-    pub total_header_size: i32,
-    pub package_flags: u32,
+    pub file_version: i32,
     pub name_count: i32,
     pub name_offset: i32,
     pub export_count: i32,
@@ -26,77 +24,85 @@ pub struct PackageSummary {
     pub import_offset: i32,
 }
 
-impl PackageSummary {
-    pub fn from_file(path: &Path) -> io::Result<Self> {
-        let mut file = std::fs::File::open(path)?;
-        Self::read(&mut file)
-    }
+#[derive(Debug)]
+pub struct PackageInfo {
+    pub header: PackageHeader,
+    pub names: Vec<String>,
+}
 
-    pub fn read<R: Read + Seek>(reader: &mut R) -> io::Result<Self> {
-        let magic = reader.read_u32::<LittleEndian>()?;
-        if magic != UE4_MAGIC {
+impl PackageInfo {
+    pub fn from_file(path: &Path) -> io::Result<Self> {
+        let data = std::fs::read(path)?;
+        let mut cursor = Cursor::new(&data);
+
+        let header = Self::read_header(&mut cursor)?;
+
+        if header.magic != PACKAGE_MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Not a valid .uasset file (bad magic)",
+                "not a valid .uasset file",
             ));
         }
 
-        let legacy_version = reader.read_i32::<LittleEndian>()?;
+        // Read name table
+        let names = if header.name_offset > 0 && header.name_count > 0 {
+            Self::read_names(&data, &header)?
+        } else {
+            Vec::new()
+        };
 
-        // Skip legacy UE3 version if present
-        let mut file_version_ue4 = 0i32;
-        let mut file_version_ue5 = 0i32;
+        Ok(Self { header, names })
+    }
 
+    fn read_header(cursor: &mut Cursor<&Vec<u8>>) -> io::Result<PackageHeader> {
+        let magic = cursor.read_u32::<LittleEndian>()?;
+        let legacy_version = cursor.read_i32::<LittleEndian>()?;
+
+        // Skip legacy header depending on version
         if legacy_version < -7 {
             // UE5 format
-            file_version_ue5 = reader.read_i32::<LittleEndian>()?;
-            file_version_ue4 = reader.read_i32::<LittleEndian>()?;
-        } else if legacy_version != -4 {
-            file_version_ue4 = reader.read_i32::<LittleEndian>()?;
+            let _ = cursor.read_i32::<LittleEndian>()?; // legacy ue3 version
         }
 
-        // Skip licensee version
-        let _licensee_version = reader.read_i32::<LittleEndian>()?;
+        let file_version = cursor.read_i32::<LittleEndian>()?;
 
-        // Skip custom versions if present
-        if legacy_version <= -2 {
-            let custom_version_count = reader.read_i32::<LittleEndian>()?;
-            // Each custom version: 16 bytes GUID + 4 bytes version
-            let skip = custom_version_count as i64 * 20;
-            reader.seek(SeekFrom::Current(skip))?;
+        // Skip to counts (simplified — real parser needs version-specific offsets)
+        // Read licensee version
+        let _ = cursor.read_i32::<LittleEndian>()?;
+
+        // Skip custom versions
+        let custom_version_count = cursor.read_i32::<LittleEndian>()?;
+        for _ in 0..custom_version_count.max(0).min(256) {
+            let mut _guid = [0u8; 16];
+            cursor.read_exact(&mut _guid)?;
+            let _ = cursor.read_i32::<LittleEndian>()?;
         }
 
-        let total_header_size = reader.read_i32::<LittleEndian>()?;
-
-        // Skip folder name (FString: length + data)
-        let folder_name_len = reader.read_i32::<LittleEndian>()?;
-        if folder_name_len > 0 {
-            reader.seek(SeekFrom::Current(folder_name_len as i64))?;
+        // Read header fields
+        let _ = cursor.read_i32::<LittleEndian>()?; // total header size
+        let mut _folder_name = Vec::new();
+        // Read FString (length-prefixed)
+        let folder_len = cursor.read_i32::<LittleEndian>()?;
+        if folder_len > 0 && folder_len < 1024 {
+            let mut buf = vec![0u8; folder_len as usize];
+            cursor.read_exact(&mut buf)?;
         }
 
-        let package_flags = reader.read_u32::<LittleEndian>()?;
-        let name_count = reader.read_i32::<LittleEndian>()?;
-        let name_offset = reader.read_i32::<LittleEndian>()?;
+        let _ = cursor.read_u32::<LittleEndian>()?; // package flags
 
-        // Skip some optional fields based on version
-        // Soft object paths, searchable names, etc.
-        if file_version_ue4 >= 459 {
-            let _soft_object_count = reader.read_i32::<LittleEndian>()?;
-            let _soft_object_offset = reader.read_i32::<LittleEndian>()?;
-        }
+        let name_count = cursor.read_i32::<LittleEndian>()?;
+        let name_offset = cursor.read_i32::<LittleEndian>()?;
+        let _ = cursor.read_i32::<LittleEndian>()?; // gatherable text data count
+        let _ = cursor.read_i32::<LittleEndian>()?; // gatherable text data offset
+        let export_count = cursor.read_i32::<LittleEndian>()?;
+        let export_offset = cursor.read_i32::<LittleEndian>()?;
+        let import_count = cursor.read_i32::<LittleEndian>()?;
+        let import_offset = cursor.read_i32::<LittleEndian>()?;
 
-        let export_count = reader.read_i32::<LittleEndian>()?;
-        let export_offset = reader.read_i32::<LittleEndian>()?;
-        let import_count = reader.read_i32::<LittleEndian>()?;
-        let import_offset = reader.read_i32::<LittleEndian>()?;
-
-        Ok(PackageSummary {
+        Ok(PackageHeader {
             magic,
             legacy_version,
-            file_version_ue4,
-            file_version_ue5,
-            total_header_size,
-            package_flags,
+            file_version,
             name_count,
             name_offset,
             export_count,
@@ -106,8 +112,75 @@ impl PackageSummary {
         })
     }
 
-    /// Check if this is a UE5 package
-    pub fn is_ue5(&self) -> bool {
-        self.legacy_version < -7
+    fn read_names(data: &[u8], header: &PackageHeader) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        let mut cursor = Cursor::new(data);
+        cursor.set_position(header.name_offset as u64);
+
+        for _ in 0..header.name_count.min(10000) {
+            // Read FString
+            let len = cursor.read_i32::<LittleEndian>()?;
+            if len <= 0 || len > 4096 {
+                break;
+            }
+
+            let is_unicode = len < 0;
+            let actual_len = if is_unicode { (-len) as usize * 2 } else { len as usize };
+
+            let mut buf = vec![0u8; actual_len];
+            cursor.read_exact(&mut buf)?;
+
+            let name = if is_unicode {
+                String::from_utf16_lossy(
+                    &buf.chunks(2)
+                        .map(|c| u16::from_le_bytes([c[0], c.get(1).copied().unwrap_or(0)]))
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                // Trim null terminator
+                String::from_utf8_lossy(&buf[..buf.len().saturating_sub(1)]).into_owned()
+            };
+
+            // Read hash (case-insensitive hash, 2x u16 in UE4)
+            let _ = cursor.read_u16::<LittleEndian>()?;
+            let _ = cursor.read_u16::<LittleEndian>()?;
+
+            names.push(name);
+        }
+
+        Ok(names)
+    }
+
+    /// Try to determine the primary asset class from the name table
+    pub fn asset_class(&self) -> Option<&str> {
+        // Common UE asset class names that appear in the name table
+        let class_names = [
+            "Texture2D",
+            "StaticMesh",
+            "SkeletalMesh",
+            "Material",
+            "MaterialInstanceConstant",
+            "Blueprint",
+            "AnimSequence",
+            "AnimMontage",
+            "SoundWave",
+            "SoundCue",
+            "ParticleSystem",
+            "NiagaraSystem",
+            "WidgetBlueprint",
+            "DataTable",
+            "CurveFloat",
+            "World",
+        ];
+
+        for name in &self.names {
+            for class in &class_names {
+                if name == *class {
+                    return Some(class);
+                }
+            }
+        }
+
+        None
     }
 }
